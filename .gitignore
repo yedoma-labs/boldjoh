@@ -1,0 +1,5 @@
+.blood/
+*.o
+/boldjoh
+/dist/
+.DS_Store

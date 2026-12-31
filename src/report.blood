@@ -1,0 +1,58 @@
+namespace boldjoh
+
+/// Whole days from `now` until `then`, both in seconds. Negative once it has expired.
+pub fn days(now: i64, then: i64) -> i64 {
+    if then < now { -1 - (now - then) / 86400 } else { (then - now) / 86400 }
+}
+
+fn left(text: str, width: u64) -> str {
+    let out = text.clone()
+    while out.len() < width { out.push(" ") }
+    out
+}
+
+fn right(text: str, width: u64) -> str {
+    let out = ""
+    while out.len() + text.len() < width { out.push(" ") }
+    out.push(text)
+    out
+}
+
+fn day(t: i64) -> str { std.time.format_date(std.time.civil_from_days(t / 86400)) }
+
+/// How many of `items` expire within `limit` days or have expired.
+pub fn due(items: Vec<Item>, now: i64, limit: i64) -> u64 {
+    let n: u64 = 0
+    for i in items { if days(now, i.expires) <= limit { n = n + 1 } }
+    n
+}
+
+pub fn table(items: Vec<Item>, now: i64, limit: i64, all: bool) -> str {
+    let out = ""
+    let later: u64 = 0
+    for i in items {
+        let d = days(now, i.expires)
+        if !all && d > limit { later = later + 1; continue }
+        if out.is_empty() { out.push("     IN  EXPIRES     WHAT         NAME\n") }
+        out.push("${right(if d < 0 { "expired" } else { "${d}d" }, 7)}  ${day(i.expires)}  ${left(i.what, 11)}  ${i.name}\n")
+    }
+    if items.is_empty() { return "Nothing found that expires.\n" }
+    if out.is_empty() { return "Nothing expires within $limit days, $later more after that (--all lists them).\n" }
+    if later > 0 { out.push("\n$later more after $limit days (--all lists them)\n") }
+    out
+}
+
+@derive(std.Json)
+struct Row { what: str, name: str, expires: str, days: i64 }
+
+@derive(std.Json)
+struct Rows { items: Vec<Row>, failed: Vec<str> }
+
+/// Everything, for scripts.
+pub fn json(r: Report, now: i64) -> str {
+    let items: Vec<Row> = []
+    for i in r.items { items.push(Row { what: i.what.clone(), name: i.name.clone(), expires: day(i.expires), days: days(now, i.expires) }) }
+    let text = std.json.encode(Rows { items, failed: r.failed.clone() })
+    text.push("\n")
+    text
+}

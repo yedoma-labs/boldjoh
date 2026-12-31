@@ -1,0 +1,144 @@
+namespace boldjoh
+
+const CERT: str = r#"-----BEGIN CERTIFICATE-----
+MIIBgTCCASigAwIBAgIUffde1SOE+SkwjSL3exy+OfFGxTMwCgYIKoZIzj0EAwIw
+JzENMAsGA1UECgwEVGVzdDEWMBQGA1UEAwwNUHLDvGZ1bmcgdGVzdDAeFw0yNjAx
+MDEwMDAwMDBaFw0yNzAzMDQwNTA2MDdaMCcxDTALBgNVBAoMBFRlc3QxFjAUBgNV
+BAMMDVByw7xmdW5nIHRlc3QwWTATBgcqhkjOPQIBBggqhkjOPQMBBwNCAATIrMFu
++1iiZCvB887a4NldsMdbzBYd4NMopdWgPSu21TShmXPUsinjP9oYcTvvcxtbn2/P
+hAuA1Ih1iqNDoUW9ozIwMDAdBgNVHQ4EFgQUZdbA1qqYapkrCXSolSw8ozN4Oekw
+DwYDVR0TAQH/BAUwAwEB/zAKBggqhkjOPQQDAgNHADBEAiAT7MHvL9TFLsVRiD18
+cX4ltslMhDqEwvBzG5JzP5jHWgIgLl6WbM/Xlzt7hF67RA5WvMjwlMjFfw4kIIhw
++IGXHgI=
+-----END CERTIFICATE-----"#
+const PROFILE: str = "\u{1}junk<plist version=\"1.0\"><dict><key>ExpirationDate</key>\n<date>2027-11-15T18:03:02Z</date><key>Name</key>\n<string>A &amp; B</string></dict></plist>junk"
+
+fn malformed(b: [u8]) -> bool {
+    try { let _ = certificate(b)?; false } catch { std.Malformed { .. } => true }
+}
+
+test "a certificate" {
+    let c = pem("text before\n$CERT\n")?
+    assert c.name == "Prüfung test"
+    assert c.expires == moment("2027-03-04T05:06:07Z")?
+    let start = (CERT.find("\n") ?? 0) + 1
+    let der = base64(CERT[start..CERT.find("-----END") ?? 0])?
+    assert read_item("x.cer", der)?.expires == c.expires
+}
+
+test "damaged certificates are refused, never trapped" {
+    let start = (CERT.find("\n") ?? 0) + 1
+    let der = base64(CERT[start..CERT.find("-----END") ?? 0])?
+    for n in 0..der.len() { assert malformed(der.view_of()[0..n]) }
+    // Any answer is fine for a changed byte, as long as there is one.
+    for n in 0..der.len() {
+        let old = der[n]
+        for v in [0u8, 127u8, 128u8, 132u8, 255u8] {
+            der[n] = v
+            let _ = malformed(der)
+        }
+        der[n] = old
+    }
+}
+
+test "moments" {
+    assert moment("1970-01-02")? == 86400
+    assert moment("2026-12-31T00:00:01Z")? == moment("2026-12-31")? + 1
+    for bad in ["", "2026", "2026-13-01", "2026-02-30", "2026-01-01T25:00:00Z", "2026-01-01T1", "20ü6-01-01"] {
+        let refused = try { let _ = moment(bad)?; false } catch { std.Malformed { .. } => true }
+        assert refused
+    }
+}
+
+test "a provisioning profile" {
+    let p = profile(std.bytes.of_str(PROFILE))?
+    assert p.name == "A & B"
+    assert p.expires == moment("2027-11-15T18:03:02Z")?
+}
+
+test "profiles of Xcode are found" {
+    provide { std.sys.MemFs } {
+        let dir = "/h/Library/MobileDevice/Provisioning Profiles"
+        std.sys.Fs.make_dir_all(dir)?
+        std.sys.write_text("$dir/a.mobileprovision", PROFILE)?
+        std.sys.write_text("$dir/b.mobileprovision", "nonsense")?
+        std.sys.write_text("$dir/notes.txt", "nonsense")?
+        let r = Report { items: [], failed: [] }
+        add_profiles("/h", mut r)
+        assert r.items.len() == 1
+        assert r.failed.len() == 1
+    }
+}
+
+test "the keychain counts only certificates with a key" {
+    let a = "A"
+    let b = "B"
+    while a.len() < 40 { a.push("A"); b.push("B") }
+    let all = "SHA-256 hash: 1\nSHA-1 hash: $a\n$CERT\nSHA-256 hash: 2\nSHA-1 hash: $b\n$CERT\n"
+    let failed: Vec<str> = []
+    assert identities("  1) $a \"x\"", all, mut failed).len() == 1
+    assert identities("", all, mut failed).is_empty()
+    assert failed.is_empty()
+}
+
+fn bad_list(text: str) -> bool {
+    try { let _ = parse_list(text)?; false } catch { BadUsage { .. } => true }
+}
+
+test "the list" {
+    let l = parse_list("# mine\n\n tls a.de\ntls b.de:993\ndomain c.de\ndate 2027-03-01 my thing\nfile ~/x y.pem\n")?
+    assert l.len() == 5
+    assert l[0] == .Tls { host: "a.de", port: 443 }
+    assert l[1] == .Tls { host: "b.de", port: 993 }
+    assert l[3] == .Date { day: "2027-03-01", name: "my thing" }
+    assert l[4] == .File { path: "~/x y.pem" }
+    for bad in ["tls", "tls -x", "tls a.de:0", "tls a.de:99999", "tls a/b", "domain -o", "domain a b", "date 2027-3-1 x", "date 2027-03-01", "dates x y"] {
+        assert bad_list(bad)
+    }
+}
+
+test "the answer of a registry" {
+    let text = r#"{"events":[{"eventAction":"registration","eventDate":"1995-08-14T04:00:00Z"},{"eventAction":"expiration","eventDate":"2027-08-13T04:00:00Z"}]}"#
+    assert (rdap_expiry(text) ?? 0) == moment("2027-08-13T04:00:00Z")?
+    assert rdap_expiry("{\"errorCode\":404}").is_none()
+    assert rdap_expiry("<html>").is_none()
+}
+
+test "a renewed one replaces the old" {
+    let items = current([
+        Item { what: "profile", name: "a", expires: 5 },
+        Item { what: "profile", name: "b", expires: 7 },
+        Item { what: "profile", name: "a", expires: 9 },
+        Item { what: "tls", name: "a", expires: 1 },
+    ])
+    assert items.len() == 3
+    assert items[0].what == "tls"
+    assert items[2].expires == 9
+}
+
+test "days, table and exit" {
+    let d: i64 = 86400
+    assert days(d * 10, d * 12 - 1) == 1
+    assert days(d * 10, d * 10) == 0
+    assert days(d * 10, d * 10 - 1) == -1
+    let items: Vec<Item> = [Item { what: "date", name: "old", expires: 0 }, Item { what: "date", name: "soon", expires: d * 15 }, Item { what: "date", name: "distant", expires: d * 500 }]
+    let text = table(items, d * 10, 30, false)
+    assert text.contains("expired") && text.contains("soon") && !text.contains("distant")
+    assert table(items, d * 10, 30, true).contains("distant")
+    assert due(items, d * 10, 30) == 2
+    assert due(items, d * 10, 4) == 1
+}
+
+fn refused(args: Vec<str>) -> bool {
+    try { let _ = parse(args)?; false } catch { BadUsage { .. } => true }
+}
+
+test "options" {
+    let o = parse(["--within", "30", "--json", "a.pem", "--", "--all"])?
+    assert (o.within ?? 0) == 30 && o.json && !o.all
+    assert o.files == ["a.pem", "--all"]
+    assert refused(["--within"])
+    assert refused(["--within", "x"])
+    assert refused(["--within", "99999"])
+    assert refused(["--delete"])
+}

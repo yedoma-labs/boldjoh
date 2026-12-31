@@ -1,0 +1,98 @@
+namespace boldjoh
+
+pub const VERSION: str = "0.1.0"
+
+const USAGE: str = r#"boldjoh shows what expires next: signing certificates, provisioning profiles,
+TLS certificates, domains and dates of your own.
+
+usage: boldjoh [--within DAYS] [--all] [--json] [FILE...]
+
+  FILE           also check this certificate (PEM or DER) or provisioning profile
+  --within DAYS  show what expires within DAYS (default 90), and exit with 1 if
+                 there is anything
+  --all          show what expires later, too
+  --json         print everything as JSON
+  --help, --version
+
+Provisioning profiles and your own certificates in the keychain are found on
+their own. List the rest in ~/.config/boldjoh.conf, one on each line:
+
+  tls example.com
+  tls mail.example.com:993
+  domain example.com
+  date 2027-03-01 example.de
+  file ~/certificates/push.pem
+
+Exit status: 0 fine, 1 something expires within DAYS, 2 wrong usage,
+3 something could not be checked.
+"#
+
+pub struct Options { within: Option<i64>, all: bool = false, json: bool = false, files: Vec<str> }
+
+@derive(Eq, Show)
+pub struct BadUsage { message: str }
+
+pub fn parse(args: Vec<str>) -> Options fails { BadUsage } {
+    let o = Options { within: .None, files: [] }
+    let plain = false
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i].clone()
+        i = i + 1
+        if plain || !a.starts_with("-") {
+            o.files.push(a)
+        } else if a == "--" {
+            plain = true
+        } else if a == "--all" {
+            o.all = true
+        } else if a == "--json" {
+            o.json = true
+        } else if a == "--within" {
+            let n = std.num.parse_u64(args.get(i) ?? "") ?? 99999
+            if n > 36500 { fail BadUsage { message: "--within needs a number of days" } }
+            o.within = .Some(n.to_i64())
+            i = i + 1
+        } else {
+            fail BadUsage { message: "unknown option $a" }
+        }
+    }
+    o
+}
+
+fn run(o: Options) -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { BadUsage, std.Malformed, std.sys.IoError } {
+    let home = std.sys.Env.var("HOME") ?? ""
+    let r = Report { items: [], failed: [] }
+    if !home.is_empty() {
+        let list = std.path.join(home, ".config/boldjoh.conf")
+        if std.sys.Fs.exists(list)? { add_list(parse_list(std.sys.Fs.read_text(list)?)?, home, mut r) }
+        add_profiles(home, mut r)
+    }
+    add_keychain(mut r)
+    for f in o.files { add_file(f, mut r) }
+    r.items = current(r.items)
+    let now = std.sys.Clock.wall().ns / 1000000000
+    let limit = o.within ?? 90
+    std.sys.Stdio.write_out(if o.json { json(r, now) } else { table(r.items, now, limit, o.all) })?
+    for f in r.failed { std.sys.Stdio.eprintln("boldjoh: $f") }
+    if o.within.is_some() && due(r.items, now, limit) > 0 { return 1 }
+    if r.failed.is_empty() { 0 } else { 3 }
+}
+
+pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let args = std.os.args()
+    try {
+        if args.contains("--help") || args.contains("-h") {
+            std.sys.Stdio.write_out(USAGE)?
+            return 0
+        }
+        if args.contains("--version") {
+            std.sys.Stdio.write_out("boldjoh $VERSION\n")?
+            return 0
+        }
+        run(parse(args)?)?
+    } catch {
+        BadUsage { message } => { std.sys.Stdio.eprintln("boldjoh: $message"); 2 }
+        std.Malformed { .. } => { std.sys.Stdio.eprintln("boldjoh: the list is not valid text"); 2 }
+        std.sys.IoError { path, kind } => { std.sys.Stdio.eprintln("boldjoh: $path: ${kind.message()}"); 3 }
+    }
+}

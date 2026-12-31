@@ -1,0 +1,148 @@
+# Builds the programs for a version tag and publishes them. The tap picks the release up from there.
+name: release
+on:
+  push:
+    tags: ["v*"]
+permissions:
+  contents: read
+jobs:
+  build:
+    strategy:
+      matrix:
+        include:
+          - { os: macos-latest, asset: boldjoh-macos-arm64 }
+          - { os: macos-latest, asset: boldjoh-macos-x64, target: x86_64-apple-macosx15.0 }
+          - { os: ubuntu-latest, asset: boldjoh-linux-x64 }
+          - { os: ubuntu-24.04-arm, asset: boldjoh-linux-arm64 }
+    runs-on: ${{ matrix.os }}
+    env:
+      ASSET: ${{ matrix.asset }}
+      TARGET: ${{ matrix.target }}
+    steps:
+      - uses: actions/checkout@v7
+      - run: scripts/install-blood.sh
+      - name: Check that tag, package and program have the same version
+        run: |
+          version="${GITHUB_REF_NAME#v}"
+          grep -qF "version: \"$version\"" package.blood
+          grep -qF "VERSION: str = \"$version\"" src/main.blood
+      - run: blood check && blood lint && blood test
+      - run: blood build boldjoh.main --release ${TARGET:+--target "$TARGET"} -o "$ASSET"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: ${{ matrix.asset }}
+          path: ${{ matrix.asset }}
+          if-no-files-found: error
+  # Signs the macOS programs with the Developer ID certificate and has Apple notarize them. The secrets belong to the
+  # environment "release", which only version tags may use: no branch and no pull request can read them.
+  sign:
+    needs: build
+    environment: release
+    runs-on: macos-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: boldjoh-macos-*
+          path: dist
+          merge-multiple: true
+      - name: Import the certificate into a temporary keychain
+        env:
+          P12_BASE64: ${{ secrets.MACOS_DEVELOPER_ID_P12_BASE64 }}
+          P12_PASSWORD: ${{ secrets.MACOS_SIGNING_P12_PASSWORD }}
+        run: |
+          keychain="$RUNNER_TEMP/signing.keychain-db"
+          password=$(openssl rand -base64 24)
+          echo "::add-mask::$password"
+          (umask 077; printf '%s' "$P12_BASE64" | base64 --decode > "$RUNNER_TEMP/developer-id.p12")
+          security create-keychain -p "$password" "$keychain"
+          security set-keychain-settings -lut 3600 "$keychain"
+          security unlock-keychain -p "$password" "$keychain"
+          security import "$RUNNER_TEMP/developer-id.p12" -k "$keychain" -P "$P12_PASSWORD" -T /usr/bin/codesign
+          security set-key-partition-list -S apple-tool:,apple: -s -k "$password" "$keychain" > /dev/null
+          security list-keychains -d user -s "$keychain" login.keychain-db
+          rm -f "$RUNNER_TEMP/developer-id.p12"
+      - name: Sign
+        run: |
+          for program in dist/boldjoh-macos-arm64 dist/boldjoh-macos-x64; do
+            codesign --force --options runtime --timestamp --identifier de.yedomalabs.boldjoh \
+              --sign "Developer ID Application" --keychain "$RUNNER_TEMP/signing.keychain-db" "$program"
+            codesign --verify --strict "$program"
+            chmod +x "$program"
+          done
+      - name: Notarize
+        env:
+          KEY_BASE64: ${{ secrets.APP_STORE_CONNECT_KEY_BASE64 }}
+          KEY_ID: ${{ secrets.APP_STORE_CONNECT_KEY_ID }}
+          ISSUER_ID: ${{ secrets.APP_STORE_CONNECT_ISSUER_ID }}
+        run: |
+          key="$RUNNER_TEMP/AuthKey.p8"
+          (umask 077; printf '%s' "$KEY_BASE64" | base64 --decode > "$key")
+          ditto -c -k dist "$RUNNER_TEMP/programs.zip"
+          result="$RUNNER_TEMP/notarization.json"
+          xcrun notarytool submit "$RUNNER_TEMP/programs.zip" --key "$key" --key-id "$KEY_ID" --issuer "$ISSUER_ID" \
+            --wait --timeout 30m --output-format json | tee "$result"
+          echo
+          # notarytool can succeed although Apple rejected the programs.
+          if [ "$(jq -r .status "$result")" != "Accepted" ]; then
+            xcrun notarytool log "$(jq -r .id "$result")" --key "$key" --key-id "$KEY_ID" --issuer "$ISSUER_ID"
+            exit 1
+          fi
+          # A single program cannot carry the ticket; Gatekeeper fetches it on the first start.
+          for program in dist/boldjoh-macos-arm64 dist/boldjoh-macos-x64; do
+            codesign --verify --strict --check-notarization --test-requirement="=notarized" "$program"
+          done
+      - name: Delete the keychain and keys
+        if: always()
+        run: |
+          security delete-keychain "$RUNNER_TEMP/signing.keychain-db" || true
+          rm -f "$RUNNER_TEMP/developer-id.p12" "$RUNNER_TEMP/AuthKey.p8"
+      # The signed programs take the place of the unsigned ones.
+      - uses: actions/upload-artifact@v7
+        with:
+          name: boldjoh-macos-arm64
+          path: dist/boldjoh-macos-arm64
+          if-no-files-found: error
+          overwrite: true
+      - uses: actions/upload-artifact@v7
+        with:
+          name: boldjoh-macos-x64
+          path: dist/boldjoh-macos-x64
+          if-no-files-found: error
+          overwrite: true
+  # Starts every program on the system it is for.
+  verify:
+    needs: sign
+    strategy:
+      matrix:
+        include:
+          - { os: macos-latest, asset: boldjoh-macos-arm64 }
+          - { os: macos-15-intel, asset: boldjoh-macos-x64 }
+          - { os: ubuntu-latest, asset: boldjoh-linux-x64 }
+          - { os: ubuntu-24.04-arm, asset: boldjoh-linux-arm64 }
+    runs-on: ${{ matrix.os }}
+    env:
+      ASSET: ${{ matrix.asset }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          name: ${{ matrix.asset }}
+      - run: chmod +x "$ASSET" && test "$("./$ASSET" --version)" = "boldjoh ${GITHUB_REF_NAME#v}"
+      - if: runner.os == 'macOS'
+        run: codesign --verify --strict --check-notarization --test-requirement="=notarized" "$ASSET"
+      - run: scripts/test-program.sh "./$ASSET"
+  publish:
+    needs: verify
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          path: dist
+          merge-multiple: true
+      - run: cd dist && sha256sum boldjoh-* > SHA256SUMS
+      - run: gh release create "$GITHUB_REF_NAME" dist/* --repo "$GITHUB_REPOSITORY" --verify-tag --title "$GITHUB_REF_NAME" --generate-notes
+        env:
+          GH_TOKEN: ${{ github.token }}

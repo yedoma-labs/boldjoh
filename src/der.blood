@@ -1,0 +1,125 @@
+namespace boldjoh
+
+/// One DER element: its tag, and where its content starts and ends.
+@derive(Copy)
+struct Der { tag: u8, start: u64, end: u64 }
+
+/// The element at `at`, which has to end at or before `limit`.
+fn element(b: [u8], at: u64, limit: u64) -> Der fails { std.Malformed } {
+    if limit > b.len() || at + 2 > limit { fail std.Malformed { at } }
+    let first = b[at + 1].to_u64()
+    let start = at + 2
+    let len = first
+    if first >= 128 {
+        let count = first - 128
+        if count == 0 || count > 4 || start + count > limit { fail std.Malformed { at } }
+        len = 0
+        for i in 0..count { len = len * 256 + b[start + i].to_u64() }
+        start = start + count
+    }
+    if start + len > limit { fail std.Malformed { at } }
+    Der { tag: b[at], start, end: start + len }
+}
+
+fn expect(b: [u8], at: u64, limit: u64, tag: u8) -> Der fails { std.Malformed } {
+    let e = element(b, at, limit)?
+    if e.tag != tag { fail std.Malformed { at } }
+    e
+}
+
+pub struct Certificate { name: str, expires: i64 }
+
+/// Common name and end of validity of a DER certificate. Nothing else of it is checked.
+pub fn certificate(b: [u8]) -> Certificate fails { std.Malformed } {
+    let outer = expect(b, 0, b.len(), 48)?
+    let body = expect(b, outer.start, outer.end, 48)?
+    let next = element(b, body.start, body.end)?
+    // The version is optional.
+    if next.tag == 160 { next = element(b, next.end, body.end)? }
+    let algorithm = expect(b, next.end, body.end, 48)?
+    let issuer = expect(b, algorithm.end, body.end, 48)?
+    let validity = expect(b, issuer.end, body.end, 48)?
+    let subject = expect(b, validity.end, body.end, 48)?
+    let from = element(b, validity.start, validity.end)?
+    let until = element(b, from.end, validity.end)?
+    Certificate { name: common_name(b, subject)?, expires: asn1_time(b, until)? }
+}
+
+fn common_name(b: [u8], subject: Der) -> str fails { std.Malformed } {
+    let found = ""
+    let at = subject.start
+    while at < subject.end {
+        let set = expect(b, at, subject.end, 49)?
+        let pair = expect(b, set.start, set.end, 48)?
+        let id = expect(b, pair.start, pair.end, 6)?
+        let value = element(b, id.end, pair.end)?
+        // 2.5.4.3
+        if id.end - id.start == 3 && b[id.start] == 85 && b[id.start + 1] == 4 && b[id.start + 2] == 3 {
+            found = std.text.from_utf8_slice(b[value.start..value.end])?
+        }
+        at = set.end
+    }
+    found
+}
+
+/// Seconds since 1970 of a UTCTime (`YYMMDDHHMMSSZ`) or GeneralizedTime (`YYYYMMDDHHMMSSZ`).
+fn asn1_time(b: [u8], e: Der) -> i64 fails { std.Malformed } {
+    let digits = std.text.from_utf8_slice(b[e.start..e.end])?
+    if e.tag == 23 && digits.len() == 13 {
+        let year = std.num.parse_u64(digits[0..2]) ?? 0
+        digits = "${if year < 50 { "20" } else { "19" }}$digits"
+    }
+    if digits.len() != 15 || !digits.ends_with("Z") { fail std.Malformed { at: e.start } }
+    for i in 0..14 { if digits.byte(i) < 48 || digits.byte(i) > 57 { fail std.Malformed { at: e.start } } }
+    moment("${digits[0..4]}-${digits[4..6]}-${digits[6..8]}T${digits[8..10]}:${digits[10..12]}:${digits[12..14]}")?
+}
+
+/// Seconds since 1970 of `2027-01-31` or `2027-01-31T10:20:30`, read as UTC. Anything after the seconds is ignored.
+pub fn moment(text: str) -> i64 fails { std.Malformed } {
+    for c in std.bytes.of_str(text) { if c > 127 { fail std.Malformed { at: 0 } } }
+    if text.len() < 10 { fail std.Malformed { at: 0 } }
+    let days = std.time.days_from_civil(std.time.parse_date(text[0..10])?)
+    if text.len() == 10 { return days * 86400 }
+    if text.len() < 19 { fail std.Malformed { at: 10 } }
+    let hour = std.num.parse_i64(text[11..13]) ?? 99
+    let minute = std.num.parse_i64(text[14..16]) ?? 99
+    let second = std.num.parse_i64(text[17..19]) ?? 99
+    if hour < 0 || hour > 23 || minute < 0 || minute > 59 || second < 0 || second > 60 { fail std.Malformed { at: 11 } }
+    days * 86400 + hour * 3600 + minute * 60 + second
+}
+
+pub fn base64(text: str) -> Vec<u8> fails { std.Malformed } {
+    let out: Vec<u8> = []
+    let bits: u64 = 0
+    let have: u64 = 0
+    let at: u64 = 0
+    for c in std.bytes.of_str(text) {
+        at = at + 1
+        let v: u64 = if c >= 65 && c <= 90 { c.to_u64() - 65 }
+            else if c >= 97 && c <= 122 { c.to_u64() - 71 }
+            else if c >= 48 && c <= 57 { c.to_u64() + 4 }
+            else if c == 43 { 62 }
+            else if c == 47 { 63 }
+            else if c == 61 || c == 10 || c == 13 || c == 32 { continue }
+            else { fail std.Malformed { at } }
+        bits = (bits * 64 + v) % 65536
+        have = have + 6
+        if have >= 8 {
+            have = have - 8
+            out.push(((bits >> have) % 256).to_u8())
+        }
+    }
+    out
+}
+
+const BEGIN: str = "-----BEGIN CERTIFICATE-----"
+
+/// The first certificate in PEM `text`.
+pub fn pem(text: str) -> Certificate fails { std.Malformed } {
+    let start = text.find(BEGIN) ?? text.len()
+    if start == text.len() { fail std.Malformed { at: 0 } }
+    let from = start + BEGIN.len()
+    let end = text.find_from("-----END CERTIFICATE-----", from) ?? 0
+    if end == 0 { fail std.Malformed { at: start } }
+    certificate(base64(text[from..end])?)?
+}

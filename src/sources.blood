@@ -1,0 +1,239 @@
+namespace boldjoh
+
+/// Something that expires. `expires` is in seconds since 1970.
+pub struct Item { what: str, name: str, expires: i64 }
+
+/// What was found, and what could not be checked and why.
+pub struct Report { items: Vec<Item>, failed: Vec<str> }
+
+/// A line of the list the user keeps.
+@derive(Eq, Show)
+pub enum Entry {
+    Tls { host: str, port: u64 },
+    Domain { name: str },
+    Date { day: str, name: str },
+    File { path: str },
+}
+
+/// Only letters, digits, dots and inner hyphens, so that a name is never taken for an option.
+fn is_host(name: str) -> bool {
+    if name.is_empty() || name.len() > 253 || name.starts_with("-") || name.starts_with(".") { return false }
+    for c in std.bytes.of_str(name) {
+        let ok = (c >= 97 && c <= 122) || (c >= 65 && c <= 90) || (c >= 48 && c <= 57) || c == 45 || c == 46
+        if !ok { return false }
+    }
+    true
+}
+
+/// Reads the list: `tls HOST[:PORT]`, `domain NAME`, `date YYYY-MM-DD NAME` and `file PATH`, one on each line.
+pub fn parse_list(text: str) -> Vec<Entry> fails { BadUsage } {
+    let out: Vec<Entry> = []
+    let number: u64 = 0
+    for raw in text.lines() {
+        number = number + 1
+        let line = raw.replace("\t", " ").trim().clone()
+        if line.is_empty() || line.starts_with("#") { continue }
+        let bad = BadUsage { message: "list, line $number: cannot read \"$line\"" }
+        let space = line.find(" ") ?? line.len()
+        let kind = line[0..space].clone()
+        let rest = line[space..line.len()].trim().clone()
+        if rest.is_empty() { fail bad }
+        if kind == "tls" {
+            let colon = rest.find(":") ?? rest.len()
+            let host = rest[0..colon].clone()
+            let port = if colon == rest.len() { 443u64 } else { std.num.parse_u64(rest[colon + 1..rest.len()]) ?? 0 }
+            if !is_host(host) || port == 0 || port > 65535 { fail bad }
+            out.push(.Tls { host, port })
+        } else if kind == "domain" {
+            if !is_host(rest) { fail bad }
+            out.push(.Domain { name: rest })
+        } else if kind == "date" {
+            let end = rest.find(" ") ?? rest.len()
+            let day = rest[0..end].clone()
+            let name = rest[end..rest.len()].trim().clone()
+            let known = try { let _ = moment(day)?; day.len() == 10 } catch { std.Malformed { .. } => false }
+            if !known || name.is_empty() { fail bad }
+            out.push(.Date { day, name })
+        } else if kind == "file" {
+            out.push(.File { path: rest })
+        } else {
+            fail bad
+        }
+    }
+    out
+}
+
+/// The text of the element after `<key>name</key>` in an XML property list.
+fn plist_value(text: str, name: str) -> Option<str> {
+    let key = "<key>$name</key>"
+    let at = text.find(key) ?? text.len()
+    if at == text.len() { return .None }
+    let open = text.find_from(">", at + key.len()) ?? text.len()
+    let close = text.find_from("</", open) ?? text.len()
+    if open >= close || close == text.len() { return .None }
+    let value = text[open + 1..close].clone()
+    for pair in [("&lt;", "<"), ("&gt;", ">"), ("&quot;", "\""), ("&apos;", "'"), ("&amp;", "&")] { value = value.replace(pair.0, pair.1).clone() }
+    .Some(value)
+}
+
+/// Where `needle` starts in `b` at or after `from`, or the length of `b`.
+fn search(b: [u8], needle: str, from: u64) -> u64 {
+    let n = std.bytes.of_str(needle)
+    let at = from
+    while at + n.len() <= b.len() {
+        let same: u64 = 0
+        while same < n.len() && b[at + same] == n[same] { same = same + 1 }
+        if same == n.len() { return at }
+        at = at + 1
+    }
+    b.len()
+}
+
+/// A provisioning profile: a signed message with a readable property list in it.
+pub fn profile(b: [u8]) -> Item fails { std.Malformed } {
+    let start = search(b, "<plist", 0)
+    let end = search(b, "</plist>", start)
+    if end == b.len() { fail std.Malformed { at: 0 } }
+    let text = std.text.from_utf8_slice(b[start..end])?
+    let .Some(name) = plist_value(text, "Name") else { fail std.Malformed { at: start } }
+    let .Some(until) = plist_value(text, "ExpirationDate") else { fail std.Malformed { at: start } }
+    Item { what: "profile", name, expires: moment(until)? }
+}
+
+/// A profile or a certificate in PEM or DER.
+pub fn read_item(path: str, b: [u8]) -> Item fails { std.Malformed } {
+    if path.ends_with(".mobileprovision") || path.ends_with(".provisionprofile") { return profile(b)? }
+    let c = if search(b, BEGIN, 0) < b.len() { pem(std.text.from_utf8_slice(b)?)? } else { certificate(b)? }
+    Item { what: "certificate", name: if c.name.is_empty() { path.clone() } else { c.name.clone() }, expires: c.expires }
+}
+
+fn add_file(path: str, mut r: Report) needs { std.sys.Fs } {
+    try {
+        r.items.push(read_item(path, std.sys.Fs.read(path)?)?)
+    } catch {
+        std.sys.IoError { kind, .. } => r.failed.push("$path: ${kind.message()}")
+        std.Malformed { .. } => r.failed.push("$path: neither a certificate nor a provisioning profile")
+    }
+}
+
+/// The provisioning profiles that Xcode keeps.
+fn add_profiles(home: str, mut r: Report) needs { std.sys.Fs } {
+    for dir in ["Library/Developer/Xcode/UserData/Provisioning Profiles", "Library/MobileDevice/Provisioning Profiles"] {
+        let path = std.path.join(home, dir)
+        let entries = try { if std.sys.Fs.exists(path)? { std.sys.Fs.list(path)? } else { [] } } catch {
+            std.sys.IoError { kind, .. } => { r.failed.push("$path: ${kind.message()}"); continue }
+        }
+        for e in entries {
+            if e.name.ends_with(".mobileprovision") || e.name.ends_with(".provisionprofile") { add_file(std.path.join(path, e.name), mut r) }
+        }
+    }
+}
+
+const SECURITY: str = "/usr/bin/security"
+
+fn command(program: str, args: Vec<str>) -> std.sys.Command {
+    let cmd = std.sys.command(program)
+    cmd.args = args.clone()
+    cmd.timeout_ns = 20000000000
+    cmd
+}
+
+/// Certificates of the keychain that have a private key. The keys themselves are not read.
+fn add_keychain(mut r: Report) needs { std.sys.Fs, std.sys.Process } {
+    try {
+        if !std.sys.Fs.exists(SECURITY)? { return }
+        let own = std.sys.Process.run_status(command(SECURITY, ["find-identity"]))?
+        let all = std.sys.Process.run_status(command(SECURITY, ["find-certificate", "-a", "-Z", "-p"]))?
+        for item in identities(own.stdout, all.stdout, mut r.failed) { r.items.push(item.clone()) }
+    } catch {
+        std.sys.IoError { kind, .. } => r.failed.push("keychain: ${kind.message()}")
+    }
+}
+
+/// The certificates in `all` (`security find-certificate -a -Z -p`) whose hash `own` (`security find-identity`) lists.
+pub fn identities(own: str, all: str, mut failed: Vec<str>) -> Vec<Item> {
+    let out: Vec<Item> = []
+    let mark = "SHA-1 hash: "
+    let parts = all.split(mark)
+    for i in 1..parts.len() {
+        let part = parts[i].clone()
+        let end = part.find("\n") ?? part.len()
+        let hash = part[0..end].trim().clone()
+        if hash.len() != 40 || !own.contains(hash) { continue }
+        try {
+            let c = pem(part)?
+            out.push(Item { what: "certificate", name: c.name.clone(), expires: c.expires })
+        } catch { std.Malformed { .. } => failed.push("keychain: cannot read certificate $hash") }
+    }
+    out
+}
+
+/// The day a domain expires, from the answer of its registry (RDAP).
+pub fn rdap_expiry(text: str) -> Option<i64> {
+    try {
+        let events = std.json.Cursor.new(text).field("events")?
+        while events.next_elem()? is .Some(e) {
+            if e.field("eventAction")?.as_str()? == "expiration" { return .Some(moment(e.field("eventDate")?.as_str()?)?) }
+        }
+        .None
+    } catch { std.json.Bad { .. } | std.Malformed { .. } => .None }
+}
+
+/// Checks the entries of the list. Servers and registries are asked at the same time.
+fn add_list(list: Vec<Entry>, home: str, mut r: Report) needs { std.sys.Fs, std.sys.Process } {
+    let names: Vec<str> = []
+    let is_tls: Vec<bool> = []
+    let commands: Vec<std.sys.Command> = []
+    for e in list {
+        match e {
+            .Date { day, name } => r.items.push(Item { what: "date", name: name.clone(), expires: moment(day) ?? 0 }),
+            .File { path } => {
+                let below = if path.starts_with("~/") { path[2..path.len()].clone() } else { "" }
+                let full = if below.is_empty() { path.clone() } else { std.path.join(home, below) }
+                add_file(full, mut r)
+            },
+            .Tls { host, port } => {
+                names.push(if port == 443 { host.clone() } else { "$host:$port" })
+                is_tls.push(true)
+                commands.push(command("openssl", ["s_client", "-connect", "$host:$port", "-servername", host.clone()]))
+            },
+            .Domain { name } => {
+                names.push(name.clone())
+                is_tls.push(false)
+                commands.push(command("curl", ["-sSL", "--proto", "=https", "--proto-redir", "=https", "--max-time", "15", "https://rdap.org/domain/$name"]))
+            },
+        }
+    }
+    let outputs = try { std.sys.run_batch(commands, 8)? } catch {
+        std.sys.IoError { path, kind } => { r.failed.push("$path: ${kind.message()}"); return }
+    }
+    for i in 0..outputs.len() {
+        let name = names[i].clone()
+        if is_tls[i] {
+            try { r.items.push(Item { what: "tls", name: name.clone(), expires: pem(outputs[i].stdout)?.expires }) } catch {
+                std.Malformed { .. } => r.failed.push("tls $name: no certificate received")
+            }
+        } else if rdap_expiry(outputs[i].stdout) is .Some(t) {
+            r.items.push(Item { what: "domain", name, expires: t })
+        } else {
+            r.failed.push("domain $name: the registry names no expiry date, add it with: date YYYY-MM-DD $name")
+        }
+    }
+}
+
+/// Keeps the longest valid one of several with the same name, as a renewed one replaces the old, soonest first.
+pub fn current(items: Vec<Item>) -> Vec<Item> {
+    let at = Map.new<str, u64>()
+    let out: Vec<Item> = []
+    for i in items {
+        let key = "${i.what} ${i.name}"
+        if at.lookup(key) is .Some(n) {
+            if out[n].expires < i.expires { out[n].expires = i.expires }
+        } else {
+            at.insert(key, out.len())
+            out.push(i.clone())
+        }
+    }
+    out.sort_by({ (a: Item, b: Item) -> Ordering => a.expires.cmp(b.expires) })
+    out
+}
